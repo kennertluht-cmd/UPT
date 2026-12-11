@@ -19,8 +19,12 @@ Examples:
   python run_eval.py --backend ollama --model 1.5B --condition all --limit 3
   python run_eval.py --backend vllm --model 7B --condition all
 
+  python run_eval.py --backend vllm --model 7B --condition all --skip_grading   # GPU only
+
 Results: results/<backend>/<model>/<condition>.jsonl (one line per problem).
-If a run stops, start the same command again and it continues where it left off.
+Answers are saved in chunks of CHUNK_SIZE problems. If a run stops, start the same
+command again and it continues where it left off.
+Grading needs no GPU: run the same command later on the Mac (raw files present).
 """
 
 import argparse
@@ -45,6 +49,7 @@ TOP_P = 0.95
 MAX_MODEL_LEN = 32768          # prompt + answer, as in Barua's eval.py
 CONFIDENCE_THRESHOLD = 0.9     # language check
 COMPLIANCE_THRESHOLD = 0.9     # language check
+CHUNK_SIZE = 100               # vLLM: answers are written to disk after every chunk
 
 BARUA_DATA = "Multilingual-Long-CoT/eval/benchmarks/mt-math-500"
 ESTONIAN_DATA = "translated_et_fable.json"
@@ -290,13 +295,19 @@ def run_condition(args, condition, problems, tokenizer):
             "hit_limit": n_tokens >= limit,
         }
 
+    start = time.time()
     if todo and args.backend == "vllm":
-        prompts = [build_prompt(tokenizer, p[question_col], reasoning_language) for p in todo]
-        results = generate_vllm(prompts, hf_name, tokenizer)
-        with open(raw_path, "a", encoding="utf-8") as f:
-            for p, prompt, (text, n) in zip(todo, prompts, results):
-                limit = MAX_MODEL_LEN - len(tokenizer(prompt)["input_ids"])
-                f.write(json.dumps(make_record(p, text, n, limit), ensure_ascii=False) + "\n")
+        # In chunks, so a crash after hours of work loses at most one chunk
+        for c in range(0, len(todo), CHUNK_SIZE):
+            chunk = todo[c:c + CHUNK_SIZE]
+            prompts = [build_prompt(tokenizer, p[question_col], reasoning_language) for p in chunk]
+            results = generate_vllm(prompts, hf_name, tokenizer)
+            with open(raw_path, "a", encoding="utf-8") as f:
+                for p, prompt, (text, n) in zip(chunk, prompts, results):
+                    limit = MAX_MODEL_LEN - len(tokenizer(prompt)["input_ids"])
+                    f.write(json.dumps(make_record(p, text, n, limit), ensure_ascii=False) + "\n")
+            print(f"  [{condition}] {len(done) + c + len(chunk)}/{len(problems)} saved, "
+                  f"{(time.time() - start) / 60:.1f} min", flush=True)
 
     if todo and args.backend == "ollama":
         for i, p in enumerate(todo, 1):
@@ -305,6 +316,11 @@ def run_condition(args, condition, problems, tokenizer):
             with open(raw_path, "a", encoding="utf-8") as f:   # saved after every problem
                 f.write(json.dumps(make_record(p, text, n, args.max_tokens), ensure_ascii=False) + "\n")
             print(f"  {i}/{len(todo)} problem {p['row_index']}: {n} tokens")
+
+    if todo:
+        print(f"[{condition}] generation took {(time.time() - start) / 60:.1f} min", flush=True)
+    if args.skip_grading:
+        return
 
     # 2) Grade all answers (always redone from the raw file, so it is cheap to rerun)
     raw = read_jsonl(raw_path)
@@ -320,6 +336,10 @@ def run_condition(args, condition, problems, tokenizer):
           f"answers correct {sum(r['answer_alone'] for r in labeled)}, "
           f"language ok {sum(r['language_compliance'] for r in labeled)}, "
           f"hit limit {sum(r['hit_limit'] for r in labeled)}")
+    failed = sum(r["verified_by"] == "gpt5mini_failed" for r in labeled)
+    if failed:
+        print(f"[{condition}] WARNING: gpt-5-mini failed on {failed} answers (counted as wrong). "
+              f"Check OPENAI_API_KEY and credit, then run the same command again.")
 
 
 # -------------------------
@@ -334,6 +354,7 @@ def main():
     parser.add_argument("--limit", type=int, default=500, help="number of problems (test with a few first)")
     parser.add_argument("--max_tokens", type=int, default=2048, help="answer limit for ollama tests only")
     parser.add_argument("--output", default="results")
+    parser.add_argument("--skip_grading", action="store_true", help="only generate answers (GPU), grade later")
     args = parser.parse_args()
 
     from transformers import AutoTokenizer
