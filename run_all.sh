@@ -6,7 +6,7 @@
 #   tail -f run.log        # watch progress, Ctrl+C only stops watching
 
 cd "$(dirname "$0")"
-export HF_HOME=/workspace/hf_cache     # models go to the volume disk, not the small container disk
+export HF_HOME=${HF_HOME:-/workspace/.cache/huggingface}   # keep models on the volume disk
 mkdir -p results/vllm
 nvidia-smi > results/vllm/gpu_$(date +%Y%m%d_%H%M).txt
 pip freeze > results/vllm/environment.txt

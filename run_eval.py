@@ -141,7 +141,7 @@ def generate_vllm(prompts, hf_name, tokenizer):
             tensor_parallel_size=max(1, torch.cuda.device_count()),
             revision="main",
             trust_remote_code=True,
-            enforce_eager=True,
+            enforce_eager=False,  # Barua: True. CUDA graphs only change speed (~7x faster), not the settings
         )
     llm = _llm
     # Prompt + answer must fit into MAX_MODEL_LEN, so the answer limit depends on the prompt length
@@ -182,32 +182,65 @@ def generate_ollama_one(prompt, ollama_name, max_tokens):
 
 _openai_client = None
 
+# Barua et al. used gpt-5-mini. OpenAI shut it down on 11 Dec 2026, so we use its
+# official replacement. Same prompt and settings as Barua where the new model accepts them.
+JUDGE_MODEL = "gpt-6.1-terra"
+JUDGE_SETTINGS = {
+    "max_completion_tokens": 1024,
+    "temperature": 1.0,
+    "reasoning_effort": "medium",
+}
+DROPPED_SETTINGS = set()           # settings the API rejected (printed, so they can be reported)
+SKIP_FLEX = []                     # becomes [True] if the model does not offer the flex tier
+JUDGE_USAGE = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
 
-def ask_gpt5_mini(prompt):
-    """Barua's settings: gpt-5-mini, flex tier first, then auto; 3 retries each."""
+
+def ask_judge(prompt):
+    """Barua's settings: flex tier first, then auto; 4 attempts each.
+    If the API rejects a setting as unsupported, it is dropped (once) and reported."""
     global _openai_client
-    from openai import OpenAI
+    import openai
     if _openai_client is None:
-        _openai_client = OpenAI()  # reads OPENAI_API_KEY
+        _openai_client = openai.OpenAI()  # reads OPENAI_API_KEY
 
     for tier in ("flex", "auto"):
-        for attempt in range(4):
+        if tier == "flex" and SKIP_FLEX:
+            continue
+        attempt = 0
+        while attempt < 4:
+            settings = {k: v for k, v in JUDGE_SETTINGS.items() if k not in DROPPED_SETTINGS}
             try:
                 resp = _openai_client.chat.completions.create(
-                    model="gpt-5-mini",
+                    model=JUDGE_MODEL,
                     messages=[{"role": "user", "content": prompt}],
-                    max_completion_tokens=1024,
-                    temperature=1.0,
-                    reasoning_effort="medium",
                     service_tier=tier,
+                    **settings,
                 )
+                JUDGE_USAGE["calls"] += 1
+                if resp.usage:
+                    JUDGE_USAGE["input_tokens"] += resp.usage.prompt_tokens or 0
+                    JUDGE_USAGE["output_tokens"] += resp.usage.completion_tokens or 0
                 text = resp.choices[0].message.content or ""
                 if text:
                     return text
                 break  # empty answer: try the next tier
+            except openai.BadRequestError as e:
+                msg = str(e)
+                bad = [k for k in settings if k in msg]
+                if bad and "service_tier" not in msg:
+                    for k in bad:
+                        DROPPED_SETTINGS.add(k)
+                        print(f"  NOTE: {JUDGE_MODEL} does not accept {k}={JUDGE_SETTINGS[k]!r}, sending without it")
+                    continue  # retry at once without that setting
+                print(f"  {JUDGE_MODEL} ({tier}) rejected the request: {e}")
+                if tier == "flex" and "service_tier" in msg:
+                    SKIP_FLEX.append(True)
+                    print(f"  NOTE: {JUDGE_MODEL} has no flex tier, using auto from now on")
+                break  # e.g. flex not available for this model: try the next tier
             except Exception as e:
-                print(f"  gpt-5-mini ({tier}) attempt {attempt + 1} failed: {e}")
+                print(f"  {JUDGE_MODEL} ({tier}) attempt {attempt + 1} failed: {e}")
                 time.sleep(min(0.75 * 2 ** attempt, 8.0))
+            attempt += 1
     return ""
 
 
@@ -224,15 +257,15 @@ def check_answer(response, gold, question):
         if is_equiv(gold, remove_boxed(boxed)):
             return True, "is_equiv"
     except Exception:
-        pass  # unusual \boxed format: let gpt-5-mini decide
+        pass  # unusual \boxed format: let the judge model decide
 
     prompt = verify_answer_template.format(problem=question, gt_solution=gold, model_solution=boxed)
-    text = ask_gpt5_mini(prompt)
+    text = ask_judge(prompt)
     if not text:
-        return False, "gpt5mini_failed"
+        return False, "judge_failed"
     if "Correct:" in text:
         text = text.split("Correct:")[1].strip().lower()
-    return "true" in text.lower(), "gpt5mini"
+    return "true" in text.lower(), "judge"
 
 
 def label(record, reasoning_language):
@@ -245,6 +278,7 @@ def label(record, reasoning_language):
 
     record["answer_alone"] = 1 if ans_ok else 0
     record["verified_by"] = how
+    record["judge_model"] = JUDGE_MODEL if how.startswith("judge") else None
     record["language_compliance"] = lang_ok
     record["language_compliance_score"] = lang_score
     record["language_filtered_chunks"] = n_chunks
@@ -336,9 +370,13 @@ def run_condition(args, condition, problems, tokenizer):
           f"answers correct {sum(r['answer_alone'] for r in labeled)}, "
           f"language ok {sum(r['language_compliance'] for r in labeled)}, "
           f"hit limit {sum(r['hit_limit'] for r in labeled)}")
-    failed = sum(r["verified_by"] == "gpt5mini_failed" for r in labeled)
+    print(f"[{condition}] judge ({JUDGE_MODEL}) used for {sum(r['verified_by'] == 'judge' for r in labeled)} answers; "
+          f"total so far {JUDGE_USAGE['calls']} calls, {JUDGE_USAGE['input_tokens']} input + "
+          f"{JUDGE_USAGE['output_tokens']} output tokens"
+          + (f"; settings not accepted: {sorted(DROPPED_SETTINGS)}" if DROPPED_SETTINGS else ""))
+    failed = sum(r["verified_by"] == "judge_failed" for r in labeled)
     if failed:
-        print(f"[{condition}] WARNING: gpt-5-mini failed on {failed} answers (counted as wrong). "
+        print(f"[{condition}] WARNING: {JUDGE_MODEL} failed on {failed} answers (counted as wrong). "
               f"Check OPENAI_API_KEY and credit, then run the same command again.")
 
 
