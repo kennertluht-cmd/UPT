@@ -171,26 +171,36 @@ def make_figures(summary, by_level):
     grouped_bars(summary, "mean_tokens", "Vastuse keskmine pikkus (tokenit)", "fig_length.png",
                  lambda v: f"{v:,}".replace(",", " "))
 
+    level_figure(by_level)
+
+
+def level_figure(by_level):
+    import matplotlib.pyplot as plt
     models = [m for m in MODELS if any(r["model"] == m for r in by_level)]
-    fig, axes = plt.subplots(1, len(models), figsize=(10, 3.4), dpi=200, sharey=True)
-    if len(models) == 1:
-        axes = [axes]
+    # 2x2 grid so the figure stays readable at A4 text width
+    fig, axes = plt.subplots(2, 2, figsize=(7, 6), dpi=200, sharey=True, sharex=True)
+    axes = axes.flatten()
     for ax, m in zip(axes, models):
         for c in CONDITIONS:
             pts = sorted((r["level"], r["accuracy_pct"]) for r in by_level
                          if r["model"] == m and r["condition"] == NAMES[c])
             if pts:
                 ax.plot([p[0] for p in pts], [p[1] for p in pts], color=COLORS[c], linewidth=2,
-                        marker=MARKERS[c], markersize=6, markeredgecolor="white", markeredgewidth=1.2,
+                        marker=MARKERS[c], markersize=7, markeredgecolor="white", markeredgewidth=1.2,
                         label=NAMES[c])
-        ax.set_title(LABELS[m], fontsize=11, color="#191919", pad=8)
+        ax.set_title(LABELS[m], fontsize=12, color="#191919", pad=8)
         ax.set_xticks([1, 2, 3, 4, 5])
-        ax.set_xlabel("Raskustase", color="#191919")
         ax.set_ylim(0, 105)
         style(ax)
-    axes[0].set_ylabel("Täpsus (%)", color="#191919")
+        # every panel gets its own axis labels and tick labels
+        ax.tick_params(labelbottom=True, labelleft=True)
+        ax.set_xlabel("Ülesande raskusaste", color="#191919", fontsize=11)
+        ax.set_ylabel("Täpsus (%)", color="#191919", fontsize=11)
+    for ax in axes[len(models):]:
+        ax.set_visible(False)
     handles, labels = axes[0].get_legend_handles_labels()
-    fig.legend(handles, labels, frameon=False, ncol=3, loc="lower center", bbox_to_anchor=(0.5, 1.0))
+    fig.legend(handles, labels, frameon=False, ncol=3, loc="lower center", bbox_to_anchor=(0.5, 1.0),
+               fontsize=11)
     fig.tight_layout()
     fig.savefig(os.path.join(OUT_DIR, "fig_by_level.png"), facecolor="white", bbox_inches="tight")
     plt.close(fig)
